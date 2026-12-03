@@ -45,7 +45,7 @@ import {
       </div>
       <div class="action-buttons">
         <button id="copyButton" type="button" data-copy-url={subscriptionOverview.subscriptionUrl}>复制订阅</button>
-        <a href={subscriptionOverview.subscriptionUrl} target="_blank" rel="noreferrer">打开 YAML</a>
+        <a id="openYamlLink" href={subscriptionOverview.subscriptionUrl} target="_blank" rel="noreferrer">打开 YAML</a>
       </div>
     </section>
 
@@ -84,7 +84,7 @@ import {
       <aside class="side-stack" aria-label="Node and traffic summary">
         <article class="data-window compact-window" id="nodes" aria-labelledby="nodes-heading">
           <h2 id="nodes-heading">节点</h2>
-          <div class="node-list">
+          <div class="node-list" id="nodeList">
             {proxyNodes.map((node) => (
               <div>
                 <div><strong>{node.name}</strong><span>{node.latency}</span></div>
@@ -98,10 +98,10 @@ import {
         <article class="data-window compact-window" id="traffic" aria-labelledby="traffic-heading">
           <h2 id="traffic-heading">流量</h2>
           <div class="traffic-summary">
-            <span>今日 <b>{subscriptionOverview.todayTrafficGb} GB</b></span>
-            <span>本月 <b>{subscriptionOverview.usedTrafficGb} GB</b></span>
+            <span>今日 <b id="trafficToday">{subscriptionOverview.todayTrafficGb} GB</b></span>
+            <span>本月 <b id="trafficMonth">{subscriptionOverview.usedTrafficGb} GB</b></span>
           </div>
-          <div class="bar-chart" aria-label="7 day traffic trend">
+          <div class="bar-chart" id="trafficBars" aria-label="7 day traffic trend">
             {trafficBars.map((bar) => <i style={`height:${bar.value}%`} title={bar.day}></i>)}
           </div>
         </article>
@@ -129,11 +129,34 @@ import {
 
   <script>
   const copyButton = document.getElementById('copyButton');
+  const openYamlLink = document.getElementById('openYamlLink');
   const updatedAt = document.getElementById('statusUpdatedAt');
   const subscriptionStatusPill = document.getElementById('subscriptionStatusPill');
   const ipActivityRows = document.getElementById('ipActivityRows');
   const unknownOnlyToggle = document.getElementById('unknownOnlyToggle');
+  const nodeList = document.getElementById('nodeList');
+  const trafficToday = document.getElementById('trafficToday');
+  const trafficMonth = document.getElementById('trafficMonth');
+  const trafficBars = document.getElementById('trafficBars');
   let latestClients = [];
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+  }
+
+  function formatBytes(bytes) {
+    if (typeof bytes !== 'number' || Number.isNaN(bytes) || bytes < 0) return '--';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  }
+
   copyButton?.addEventListener('click', async () => {
     const url = copyButton.getAttribute('data-copy-url') ?? '';
     try {
@@ -147,6 +170,61 @@ import {
       copyButton.textContent = '复制订阅';
     }, 1400);
   });
+
+  function renderNodes(nodes) {
+    if (!nodeList || !Array.isArray(nodes) || nodes.length === 0) return;
+
+    nodeList.innerHTML = nodes
+      .map((node) => {
+        const name = escapeHtml(node.name ?? 'node');
+        const status = String(node.status ?? 'unknown').toUpperCase();
+        const onlineCount = node.online && typeof node.online.clientCount === 'number'
+          ? ` · ${node.online.clientCount} 在线`
+          : '';
+        const traffic = node.traffic;
+        const trafficLine = traffic && typeof traffic === 'object'
+          ? `今日 ${formatBytes(traffic.todayBytes ?? traffic.usedBytes)} · 本月 ${formatBytes(traffic.monthBytes ?? traffic.usedBytes)}`
+          : (node.type === 'hysteria2' ? '主力 Hysteria2 / UDP / QUIC' : '保底 VLESS / WebSocket / TLS');
+        const routeHint = node.type === 'hysteria2'
+          ? 'Hysteria2 / UDP / QUIC · DNS only'
+          : 'VLESS / WebSocket / TLS · Cloudflare';
+        const domain = escapeHtml(node.domain ?? '');
+
+        return `
+          <div>
+            <div><strong>${name}</strong><span>${escapeHtml(status)}${escapeHtml(onlineCount)}</span></div>
+            <p>${escapeHtml(trafficLine)}</p>
+            <small>${escapeHtml(routeHint)}${domain ? ` · ${domain}` : ''}</small>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  function renderTraffic(traffic) {
+    if (!traffic || typeof traffic !== 'object') return;
+
+    if (trafficToday) {
+      trafficToday.textContent = formatBytes(traffic.todayBytes);
+    }
+    if (trafficMonth) {
+      trafficMonth.textContent = formatBytes(traffic.monthBytes);
+    }
+
+    if (trafficBars && Array.isArray(traffic.sevenDay) && traffic.sevenDay.length > 0) {
+      const days = traffic.sevenDay;
+      const maxBytes = Math.max(...days.map((item) => (typeof item?.bytes === 'number' ? item.bytes : 0)), 1);
+      trafficBars.innerHTML = days
+        .map((item, index) => {
+          const bytes = typeof item?.bytes === 'number' ? item.bytes : 0;
+          const pct = bytes > 0 ? Math.max(12, Math.round((bytes / maxBytes) * 100)) : 8;
+          const label = item?.date || item?.day || '';
+          const isToday = index === days.length - 1;
+          return `<i class="${isToday ? 'today-bar' : ''}" style="height:${pct}%" title="${escapeHtml(label)}: ${escapeHtml(formatBytes(bytes))}"></i>`;
+        })
+        .join('');
+    }
+  }
 
   function renderClientRows(clients) {
     if (!ipActivityRows || !Array.isArray(clients)) return;
@@ -164,22 +242,34 @@ import {
     ipActivityRows.innerHTML = visibleClients
       .slice(0, 12)
       .map((client, index) => {
-        const ip = typeof client.ip === 'string' ? client.ip : 'unknown';
-        const label = typeof client.label === 'string' ? client.label : ip;
+        const ip = escapeHtml(typeof client.ip === 'string' ? client.ip : 'unknown');
+        const label = escapeHtml(typeof client.label === 'string' ? client.label : ip);
         const known = client.known === true;
-        const lastSeen = typeof client.lastSeen === 'string' ? client.lastSeen : 'unknown';
+        const lastSeen = escapeHtml(typeof client.lastSeen === 'string' ? client.lastSeen : 'unknown');
         const node = typeof client.node === 'string' ? client.node : 'subscription';
-        const todayBytes = client.traffic && typeof client.traffic.todayBytes === 'number'
-          ? `${Math.round(client.traffic.todayBytes / 1024 / 1024)} MB`
-          : '--';
+        const source = typeof client.source === 'string' ? client.source : 'status JSON';
+        const hy2Sessions = typeof client.hy2Sessions === 'number' ? client.hy2Sessions : 0;
+        const rawTodayBytes = client.traffic && typeof client.traffic.todayBytes === 'number'
+          ? client.traffic.todayBytes
+          : null;
+
+        let trafficMain = '--';
+        let trafficSub = 'HY2 仅统计节点总计';
+        if (rawTodayBytes !== null) {
+          trafficMain = formatBytes(rawTodayBytes);
+          trafficSub = node.includes('hy2') ? 'VLESS 字节 · HY2 见节点' : 'VLESS (nginx WS)';
+        } else if (hy2Sessions > 0) {
+          trafficMain = `${hy2Sessions} 次连接`;
+          trafficSub = 'HY2 流量计入节点总计';
+        }
 
         return `
           <div class="ip-row ${index === 0 ? 'current' : ''}" role="row">
             <span><b>${ip}</b><small>${label}</small></span>
             <span><b>${known ? 'KNOWN' : 'UNKNOWN'}</b><small>${known ? 'labeled IP' : 'needs review'}</small></span>
             <span><b>${lastSeen}</b><small>from status JSON</small></span>
-            <span><b>${todayBytes}</b><small>nginx observed</small></span>
-            <span><b>${node}</b><small>nginx access log</small></span>
+            <span><b>${escapeHtml(trafficMain)}</b><small>${escapeHtml(trafficSub)}</small></span>
+            <span><b>${escapeHtml(node)}</b><small>${escapeHtml(source)}</small></span>
           </div>
         `;
       })
@@ -194,24 +284,28 @@ import {
     if (!updatedAt) return;
 
     try {
-      const statusUrl =
-        window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      const statusUrl = isLocal
         ? '/subscription-status.sample.json'
         : 'https://subs.ttlink.asia/subs/subscription-status.json';
 
-      const response = await fetch(statusUrl);
-
-
+      const response = await fetch(statusUrl, { cache: 'no-store' });
 
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
       const data = await response.json();
       renderClientRows(data.clients);
+      renderNodes(data.nodes);
+      renderTraffic(data.traffic);
 
       if (typeof data.generatedAt === 'string') {
-        updatedAt.textContent = `sample JSON · generated ${data.generatedAt}`;
+        updatedAt.textContent = `${isLocal ? 'sample JSON' : 'live JSON'} · generated ${data.generatedAt}`;
       }
       const subscription = data.subscription;
+      if (subscription && typeof subscription.url === 'string' && subscription.url) {
+        copyButton?.setAttribute('data-copy-url', subscription.url);
+        openYamlLink?.setAttribute('href', subscription.url);
+      }
       if (
         subscriptionStatusPill &&
         subscription &&
@@ -221,7 +315,7 @@ import {
         subscriptionStatusPill.textContent = `${subscription.status.toUpperCase()} · ${subscription.nodeCount} NODES`;
       }
     } catch {
-      updatedAt.textContent = `${updatedAt.textContent} · sample unavailable`;
+      updatedAt.textContent = `${updatedAt.textContent} · status unavailable`;
     }
   }
 
@@ -603,14 +697,15 @@ import {
     height: 62px;
   }
 
-  .bar-chart i {
+  :global(.bar-chart i) {
     flex: 1;
     min-height: 8px;
     border-radius: 4px 4px 0 0;
     background: #666;
   }
 
-  .bar-chart i:nth-child(6) {
+  :global(.bar-chart i.today-bar),
+  .bar-chart i:last-child {
     background: #f0f0f0;
     box-shadow: 0 0 16px rgba(255,255,255,.26);
   }
