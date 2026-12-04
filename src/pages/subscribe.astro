@@ -56,7 +56,14 @@ import {
             <h2 id="ip-heading">IP 使用窗口</h2>
             <p>最后活动、所在地、ISP、ASN、节点和用量。</p>
           </div>
-          <label class="unknown-filter"><input id="unknownOnlyToggle" type="checkbox" /> 只看未知 IP</label>
+          <div class="ip-controls">
+            <select id="ipSortSelect" class="ip-sort" aria-label="排序方式">
+              <option value="today">按今日流量</option>
+              <option value="month">按本月流量</option>
+              <option value="recent">按最近活动</option>
+            </select>
+            <label class="unknown-filter"><input id="unknownOnlyToggle" type="checkbox" /> 只看未知 IP</label>
+          </div>
         </header>
 
         <div class="ip-table" role="table" aria-label="IP usage activity">
@@ -64,7 +71,7 @@ import {
             <span>IP / Device</span>
             <span>Location / ISP</span>
             <span>Last seen</span>
-            <span>Today</span>
+            <span>Today / Month</span>
             <span>Node</span>
           </div>
           <div class="ip-scroll" id="ipActivityRows">
@@ -134,6 +141,7 @@ import {
   const subscriptionStatusPill = document.getElementById('subscriptionStatusPill');
   const ipActivityRows = document.getElementById('ipActivityRows');
   const unknownOnlyToggle = document.getElementById('unknownOnlyToggle');
+  const ipSortSelect = document.getElementById('ipSortSelect');
   const nodeList = document.getElementById('nodeList');
   const trafficToday = document.getElementById('trafficToday');
   const trafficMonth = document.getElementById('trafficMonth');
@@ -230,17 +238,35 @@ import {
     if (!ipActivityRows || !Array.isArray(clients)) return;
 
     latestClients = clients;
-    const visibleClients = unknownOnlyToggle?.checked
+    const filteredClients = unknownOnlyToggle?.checked
       ? clients.filter((client) => client?.known !== true)
-      : clients;
+      : [...clients];
 
-    if (visibleClients.length === 0) {
+    const sortMode = ipSortSelect?.value || 'today';
+    filteredClients.sort((a, b) => {
+      const aToday = typeof a?.traffic?.todayBytes === 'number' ? a.traffic.todayBytes : -1;
+      const bToday = typeof b?.traffic?.todayBytes === 'number' ? b.traffic.todayBytes : -1;
+      const aMonth = typeof a?.traffic?.monthBytes === 'number' ? a.traffic.monthBytes : -1;
+      const bMonth = typeof b?.traffic?.monthBytes === 'number' ? b.traffic.monthBytes : -1;
+      const aLast = typeof a?.lastSeen === 'string' ? a.lastSeen : '';
+      const bLast = typeof b?.lastSeen === 'string' ? b.lastSeen : '';
+
+      if (sortMode === 'month') {
+        return (bMonth - aMonth) || (bToday - aToday) || bLast.localeCompare(aLast);
+      }
+      if (sortMode === 'recent') {
+        return bLast.localeCompare(aLast) || (bToday - aToday);
+      }
+      return (bToday - aToday) || (bMonth - aMonth) || bLast.localeCompare(aLast);
+    });
+
+    if (filteredClients.length === 0) {
       ipActivityRows.innerHTML = '<div class="ip-row" role="row"><span><b>No matching IPs</b><small>filter has no results</small></span></div>';
       return;
     }
 
-    ipActivityRows.innerHTML = visibleClients
-      .slice(0, 12)
+    ipActivityRows.innerHTML = filteredClients
+      .slice(0, 30)
       .map((client, index) => {
         const ip = escapeHtml(typeof client.ip === 'string' ? client.ip : 'unknown');
         const label = escapeHtml(typeof client.label === 'string' ? client.label : ip);
@@ -252,15 +278,22 @@ import {
         const rawTodayBytes = client.traffic && typeof client.traffic.todayBytes === 'number'
           ? client.traffic.todayBytes
           : null;
+        const rawMonthBytes = client.traffic && typeof client.traffic.monthBytes === 'number'
+          ? client.traffic.monthBytes
+          : null;
 
         let trafficMain = '--';
         let trafficSub = 'HY2 仅统计节点总计';
         if (rawTodayBytes !== null) {
           trafficMain = formatBytes(rawTodayBytes);
-          trafficSub = node.includes('hy2') ? 'VLESS 字节 · HY2 见节点' : 'VLESS (nginx WS)';
+          if (rawMonthBytes !== null) {
+            trafficSub = `本月 ${formatBytes(rawMonthBytes)}`;
+          } else {
+            trafficSub = node.includes('hy2') ? 'VLESS 字节 · HY2 见节点' : 'VLESS (nginx WS)';
+          }
         } else if (hy2Sessions > 0) {
           trafficMain = `${hy2Sessions} 次连接`;
-          trafficSub = 'HY2 流量计入节点总计';
+          trafficSub = rawMonthBytes !== null ? `本月 ${formatBytes(rawMonthBytes)}` : 'HY2 流量计入节点总计';
         }
 
         return `
@@ -277,6 +310,10 @@ import {
   }
 
   unknownOnlyToggle?.addEventListener('change', () => {
+    renderClientRows(latestClients);
+  });
+
+  ipSortSelect?.addEventListener('change', () => {
     renderClientRows(latestClients);
   });
 
@@ -583,6 +620,23 @@ import {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 13px;
     white-space: nowrap;
+  }
+
+  .ip-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .ip-sort {
+    border: 1px solid rgba(255,255,255,.16);
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: #e4e4e7;
+    background: #14171c;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
   }
 
   .unknown-filter {

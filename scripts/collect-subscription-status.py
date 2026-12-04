@@ -6,9 +6,10 @@ Collects:
 - listening ports via ss
 - active subscription YAML metadata
 - Hysteria2 trafficStats API (/traffic, /online) & journalctl client IPs
+- nftables inet hy2_accounting per-IP UDP 443 rx/tx byte counters
 - Xray StatsService API (xray api statsquery / statsonline)
 - nginx access log VLESS WS client IPs and byte counts
-- persistent daily/monthly/7-day traffic counters
+- persistent daily/monthly/7-day node & per-IP traffic counters
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ DEFAULT_STATE_FILE = Path("/var/lib/ttlink-collector/traffic-state.json")
 DEFAULT_XRAY_API_SERVER = "127.0.0.1:10085"
 DEFAULT_XRAY_INBOUND_TAG = "vless-ws-in"
 DEFAULT_XRAY_USER_EMAIL = "vless@ttlink"
+DEFAULT_NFT_TABLE = "hy2_accounting"
 
 PROXY_PATH_RULES = (
     ("/vless-", "vless"),
@@ -62,6 +64,15 @@ def run_command(args: list[str], timeout: int = 5) -> tuple[int, str, str]:
 def parse_nginx_time(raw: str) -> datetime | None:
     try:
         return datetime.strptime(raw, "%d/%b/%Y:%H:%M:%S %z").astimezone()
+    except ValueError:
+        return None
+
+
+def parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone()
     except ValueError:
         return None
 
@@ -119,22 +130,52 @@ def collect_ports() -> list[dict[str, Any]]:
     return collected
 
 
-def load_known_clients(path: Path) -> dict[str, str]:
+def load_known_clients(path: Path) -> tuple[dict[str, str], list[tuple[ipaddress._BaseNetwork, str]]]:
     if not path.exists():
-        return {}
+        return {}, []
 
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        return {}
+        return {}, []
 
-    known: dict[str, str] = {}
-    for label, ips in data.items():
-        if not isinstance(label, str) or not isinstance(ips, list):
+    exact: dict[str, str] = {}
+    networks: list[tuple[ipaddress._BaseNetwork, str]] = []
+    for label, entries in data.items():
+        if not isinstance(label, str) or not isinstance(entries, list):
             continue
-        for ip in ips:
-            if isinstance(ip, str):
-                known[ip] = label
-    return known
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            item = entry.strip()
+            if not item:
+                continue
+            if "/" in item:
+                try:
+                    networks.append((ipaddress.ip_network(item, strict=False), label))
+                except ValueError:
+                    continue
+            else:
+                exact[item] = label
+
+    networks.sort(key=lambda pair: pair[0].prefixlen, reverse=True)
+    return exact, networks
+
+
+def resolve_known_label(
+    ip: str,
+    exact: dict[str, str],
+    networks: list[tuple[ipaddress._BaseNetwork, str]],
+) -> str | None:
+    if ip in exact:
+        return exact[ip]
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    for net, label in networks:
+        if addr.version == net.version and addr in net:
+            return label
+    return None
 
 
 def parse_hysteria_traffic_stats_config(config_path: Path) -> tuple[str | None, str | None]:
@@ -298,6 +339,8 @@ def collect_xray_stats(
                 stat = online_json.get("stat")
                 if isinstance(stat, dict):
                     online_count = int(stat.get("value", 0) or 0)
+                elif isinstance(online_json, dict):
+                    online_count = 0
             except ValueError:
                 pass
 
@@ -306,6 +349,56 @@ def collect_xray_stats(
         "downlink": downlink,
         "online": online_count,
     }, errors
+
+
+def collect_nft_hy2_ip_stats(table_name: str = DEFAULT_NFT_TABLE) -> dict[str, dict[str, Any]]:
+    nft_bin = shutil.which("nft") or ("/usr/sbin/nft" if Path("/usr/sbin/nft").exists() else None)
+    if not nft_bin:
+        return {}
+
+    code, stdout, _stderr = run_command([nft_bin, "-j", "list", "table", "inet", table_name])
+    if code != 0 or not stdout:
+        return {}
+
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        return {}
+
+    now = now_local()
+    stats: dict[str, dict[str, Any]] = {}
+    for item in payload.get("nftables", []) or []:
+        set_obj = item.get("set") if isinstance(item, dict) else None
+        if not isinstance(set_obj, dict):
+            continue
+        set_name = set_obj.get("name")
+        if set_name not in {"clients_rx", "clients_tx"}:
+            continue
+        direction = "rx" if set_name == "clients_rx" else "tx"
+
+        for raw_elem in set_obj.get("elem", []) or []:
+            elem = raw_elem.get("elem") if isinstance(raw_elem, dict) and "elem" in raw_elem else raw_elem
+            if not isinstance(elem, dict):
+                continue
+            ip = elem.get("val")
+            if not isinstance(ip, str) or ip in EXCLUDED_CLIENT_IPS:
+                continue
+            counter = elem.get("counter") or {}
+            byte_count = int(counter.get("bytes", 0) or 0)
+
+            seen_at: datetime | None = None
+            timeout = elem.get("timeout")
+            expires = elem.get("expires")
+            if isinstance(timeout, int) and isinstance(expires, int):
+                idle_sec = max(0, timeout - expires)
+                seen_at = (now - timedelta(seconds=idle_sec)).replace(microsecond=0)
+
+            entry = stats.setdefault(ip, {"rx": 0, "tx": 0, "lastSeen": None})
+            entry[direction] = byte_count
+            if seen_at is not None and (entry["lastSeen"] is None or seen_at > entry["lastSeen"]):
+                entry["lastSeen"] = seen_at
+
+    return stats
 
 
 def collect_vless_nginx_clients(access_log: Path, today: date) -> tuple[dict[str, dict[str, Any]], int]:
@@ -412,78 +505,20 @@ def collect_hysteria_journal_clients(hysteria_active: bool, today: date) -> dict
     return seen
 
 
-def merge_clients(
-    vless_clients: dict[str, dict[str, Any]],
-    hy2_clients: dict[str, dict[str, Any]],
-    known_clients: dict[str, str],
-) -> list[dict[str, Any]]:
-    all_ips = set(vless_clients) | set(hy2_clients)
-    merged: list[tuple[datetime, dict[str, Any]]] = []
-
-    for ip in all_ips:
-        v_info = vless_clients.get(ip)
-        h_info = hy2_clients.get(ip)
-
-        if h_info and v_info:
-            last_seen = max(h_info["lastSeen"], v_info["lastSeen"])
-            node = "hy2 + vless"
-            source = "hysteria + nginx"
-            today_bytes: int | None = v_info["vlessBytes"]
-            hy2_sessions = h_info["hy2Sessions"]
-            vless_sessions = v_info["vlessSessions"]
-            vless_bytes: int | None = v_info["vlessBytes"]
-        elif h_info:
-            last_seen = h_info["lastSeen"]
-            node = "hy2"
-            source = "hysteria journal"
-            today_bytes = None
-            hy2_sessions = h_info["hy2Sessions"]
-            vless_sessions = 0
-            vless_bytes = None
-        else:
-            assert v_info is not None
-            last_seen = v_info["lastSeen"]
-            node = "vless"
-            source = "nginx access log"
-            today_bytes = v_info["vlessBytes"]
-            hy2_sessions = 0
-            vless_sessions = v_info["vlessSessions"]
-            vless_bytes = v_info["vlessBytes"]
-
-        entry = {
-            "id": f"ip-{ip}",
-            "label": known_clients.get(ip, ip),
-            "ip": ip,
-            "known": ip in known_clients,
-            "lastSeen": last_seen.isoformat(timespec="seconds"),
-            "node": node,
-            "source": source,
-            "hy2Sessions": hy2_sessions,
-            "vlessSessions": vless_sessions,
-            "traffic": {
-                "todayBytes": today_bytes,
-                "vlessTodayBytes": vless_bytes,
-                "monthBytes": None,
-            },
-        }
-        merged.append((last_seen, entry))
-
-    merged.sort(key=lambda item: item[0], reverse=True)
-    return [entry for _ts, entry in merged]
-
-
 def load_state(path: Path | None) -> dict[str, Any]:
     if path is None or not path.exists():
-        return {"lastCounters": {}, "daily": {}}
+        return {"lastCounters": {}, "lastIpCounters": {}, "ipMeta": {}, "daily": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("lastCounters", {})
+            data.setdefault("lastIpCounters", {})
+            data.setdefault("ipMeta", {})
             data.setdefault("daily", {})
             return data
     except (OSError, ValueError):
         pass
-    return {"lastCounters": {}, "daily": {}}
+    return {"lastCounters": {}, "lastIpCounters": {}, "ipMeta": {}, "daily": {}}
 
 
 def save_state(path: Path | None, state: dict[str, Any]) -> None:
@@ -511,11 +546,16 @@ def update_traffic_state(
     today: date,
     hy2_stats: dict[str, Any] | None,
     xray_stats: dict[str, Any] | None,
-    today_ips: set[str],
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    nft_ip_stats: dict[str, dict[str, Any]],
+    vless_clients: dict[str, dict[str, Any]],
+    hy2_journal_clients: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     today_str = today.isoformat()
+    month_prefix = today.strftime("%Y-%m-")
     daily: dict[str, Any] = state.setdefault("daily", {})
     last_counters: dict[str, Any] = state.setdefault("lastCounters", {})
+    last_ip_counters: dict[str, Any] = state.setdefault("lastIpCounters", {})
+    ip_meta: dict[str, Any] = state.setdefault("ipMeta", {})
 
     day_entry = daily.setdefault(
         today_str,
@@ -523,8 +563,10 @@ def update_traffic_state(
             "hy2": {"uplink": 0, "downlink": 0},
             "vless": {"uplink": 0, "downlink": 0},
             "ips": [],
+            "ipTraffic": {},
         },
     )
+    day_ip_traffic: dict[str, Any] = day_entry.setdefault("ipTraffic", {})
 
     for key, stats in (("hy2", hy2_stats), ("vless", xray_stats)):
         if stats is None:
@@ -537,15 +579,82 @@ def update_traffic_state(
         node_day["downlink"] = int(node_day.get("downlink", 0)) + delta_down
         last_counters[key] = {"uplink": stats["uplink"], "downlink": stats["downlink"]}
 
-    existing_ips = set(day_entry.get("ips") or [])
-    day_entry["ips"] = sorted(existing_ips | today_ips)
+    # Per-IP Hysteria2 counters from nftables
+    prev_hy2_ips: dict[str, Any] = last_ip_counters.get("hy2") or {}
+    new_hy2_ips: dict[str, Any] = {}
+    for ip, curr in nft_ip_stats.items():
+        prev_ip = prev_hy2_ips.get(ip) or {}
+        d_rx = compute_delta(prev_ip.get("rx"), curr["rx"])
+        d_tx = compute_delta(prev_ip.get("tx"), curr["tx"])
+        new_hy2_ips[ip] = {"rx": curr["rx"], "tx": curr["tx"]}
+        if d_rx > 0 or d_tx > 0:
+            rec = day_ip_traffic.setdefault(ip, {"hy2Rx": 0, "hy2Tx": 0, "vless": 0})
+            rec["hy2Rx"] = int(rec.get("hy2Rx", 0)) + d_rx
+            rec["hy2Tx"] = int(rec.get("hy2Tx", 0)) + d_tx
+    if nft_ip_stats:
+        last_ip_counters["hy2"] = new_hy2_ips
 
+    # Per-IP VLESS counters from nginx access.log (handle daily logrotate cleanly)
+    prev_vless_log = last_ip_counters.get("vlessLog") or {}
+    prev_vless_bytes = prev_vless_log.get("bytes", {}) if prev_vless_log.get("date") == today_str else {}
+    new_vless_bytes: dict[str, int] = {}
+    for ip, v_info in vless_clients.items():
+        curr_b = int(v_info["vlessBytes"])
+        new_vless_bytes[ip] = curr_b
+        d_v = compute_delta(prev_vless_bytes.get(ip), curr_b)
+        if d_v > 0:
+            rec = day_ip_traffic.setdefault(ip, {"hy2Rx": 0, "hy2Tx": 0, "vless": 0})
+            rec["vless"] = int(rec.get("vless", 0)) + d_v
+    last_ip_counters["vlessLog"] = {"date": today_str, "bytes": new_vless_bytes}
+
+    # Collect today's active IPs and refresh metadata
+    active_today_ips = set(vless_clients) | set(hy2_journal_clients) | set(nft_ip_stats) | set(day_ip_traffic)
+    existing_ips = set(day_entry.get("ips") or [])
+    day_entry["ips"] = sorted(existing_ips | active_today_ips)
+
+    for ip in active_today_ips:
+        candidates: list[datetime] = []
+        if ip in vless_clients:
+            candidates.append(vless_clients[ip]["lastSeen"])
+        if ip in hy2_journal_clients:
+            candidates.append(hy2_journal_clients[ip]["lastSeen"])
+        if ip in nft_ip_stats and nft_ip_stats[ip]["lastSeen"] is not None:
+            candidates.append(nft_ip_stats[ip]["lastSeen"])
+        prev_meta = ip_meta.get(ip) or {}
+        prev_ts = parse_iso_dt(prev_meta.get("lastSeen"))
+        if prev_ts is not None:
+            candidates.append(prev_ts)
+        best_ts = max(candidates) if candidates else now_local().replace(microsecond=0)
+
+        t_rec = day_ip_traffic.get(ip) or {}
+        used_hy2 = ip in hy2_journal_clients or ip in nft_ip_stats or (int(t_rec.get("hy2Rx", 0)) + int(t_rec.get("hy2Tx", 0))) > 0
+        used_vless = ip in vless_clients or int(t_rec.get("vless", 0)) > 0
+        if used_hy2 and used_vless:
+            node_label = "hy2 + vless"
+            source_label = "nftables + nginx" if (ip in nft_ip_stats or (int(t_rec.get("hy2Rx", 0)) + int(t_rec.get("hy2Tx", 0))) > 0) else "hysteria + nginx"
+        elif used_hy2:
+            node_label = "hy2"
+            source_label = "nftables" if (ip in nft_ip_stats or (int(t_rec.get("hy2Rx", 0)) + int(t_rec.get("hy2Tx", 0))) > 0) else "hysteria journal"
+        else:
+            node_label = "vless"
+            source_label = "nginx access log"
+
+        ip_meta[ip] = {
+            "lastSeen": best_ts.isoformat(timespec="seconds"),
+            "node": node_label,
+            "source": source_label,
+        }
+
+    # Prune old daily records & stale ipMeta
     cutoff = (today - timedelta(days=STATE_RETENTION_DAYS)).isoformat()
     for day_key in list(daily.keys()):
         if day_key < cutoff:
             del daily[day_key]
+    for ip_key in list(ip_meta.keys()):
+        ts = parse_iso_dt((ip_meta.get(ip_key) or {}).get("lastSeen"))
+        if ts is not None and ts.date().isoformat() < cutoff:
+            del ip_meta[ip_key]
 
-    month_prefix = today.strftime("%Y-%m-")
     node_summaries: dict[str, dict[str, Any]] = {}
     for key in ("hy2", "vless"):
         t_node = day_entry.get(key) or {}
@@ -567,6 +676,45 @@ def update_traffic_state(
             "monthBytes": m_up + m_down,
         }
 
+    # Aggregate per-IP monthly & daily totals for current month
+    ip_aggregates: dict[str, dict[str, Any]] = {}
+    month_ips: set[str] = set()
+    for d_key, d_val in daily.items():
+        if not d_key.startswith(month_prefix) or not isinstance(d_val, dict):
+            continue
+        month_ips.update(d_val.get("ips") or [])
+        for ip, rec in (d_val.get("ipTraffic") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            month_ips.add(ip)
+            agg = ip_aggregates.setdefault(
+                ip,
+                {
+                    "hy2TodayBytes": 0,
+                    "vlessTodayBytes": 0,
+                    "hy2MonthBytes": 0,
+                    "vlessMonthBytes": 0,
+                },
+            )
+            h_bytes = int(rec.get("hy2Rx", 0)) + int(rec.get("hy2Tx", 0))
+            v_bytes = int(rec.get("vless", 0))
+            agg["hy2MonthBytes"] += h_bytes
+            agg["vlessMonthBytes"] += v_bytes
+            if d_key == today_str:
+                agg["hy2TodayBytes"] += h_bytes
+                agg["vlessTodayBytes"] += v_bytes
+
+    for ip in active_today_ips:
+        ip_aggregates.setdefault(
+            ip,
+            {
+                "hy2TodayBytes": 0,
+                "vlessTodayBytes": 0,
+                "hy2MonthBytes": 0,
+                "vlessMonthBytes": 0,
+            },
+        )
+
     seven_day: list[dict[str, Any]] = []
     for offset in range(6, -1, -1):
         d = today - timedelta(days=offset)
@@ -584,11 +732,6 @@ def update_traffic_state(
             "vlessBytes": v_bytes,
         })
 
-    month_ips: set[str] = set()
-    for d_key, d_val in daily.items():
-        if d_key.startswith(month_prefix) and isinstance(d_val, dict):
-            month_ips.update(d_val.get("ips") or [])
-
     traffic_summary = {
         "todayBytes": node_summaries["hy2"]["todayBytes"] + node_summaries["vless"]["todayBytes"],
         "monthBytes": node_summaries["hy2"]["monthBytes"] + node_summaries["vless"]["monthBytes"],
@@ -596,7 +739,102 @@ def update_traffic_state(
         "uniqueIpsMonth": len(month_ips),
         "sevenDay": seven_day,
     }
-    return traffic_summary, node_summaries
+    return traffic_summary, node_summaries, ip_aggregates
+
+
+def build_clients_from_aggregates(
+    ip_aggregates: dict[str, dict[str, Any]],
+    ip_meta: dict[str, Any],
+    vless_clients: dict[str, dict[str, Any]],
+    hy2_journal_clients: dict[str, dict[str, Any]],
+    known_exact: dict[str, str],
+    known_networks: list[tuple[ipaddress._BaseNetwork, str]],
+) -> list[dict[str, Any]]:
+    rows: list[tuple[int, int, str, dict[str, Any]]] = []
+    for ip, agg in ip_aggregates.items():
+        meta = ip_meta.get(ip) or {}
+        last_seen = meta.get("lastSeen") or now_iso()
+        node = meta.get("node") or "hy2"
+        source = meta.get("source") or "nftables"
+        label = resolve_known_label(ip, known_exact, known_networks)
+        today_total = int(agg["hy2TodayBytes"]) + int(agg["vlessTodayBytes"])
+        month_total = int(agg["hy2MonthBytes"]) + int(agg["vlessMonthBytes"])
+
+        entry = {
+            "id": f"ip-{ip}",
+            "label": label or ip,
+            "ip": ip,
+            "known": label is not None,
+            "lastSeen": last_seen,
+            "node": node,
+            "source": source,
+            "hy2Sessions": int((hy2_journal_clients.get(ip) or {}).get("hy2Sessions", 0)),
+            "vlessSessions": int((vless_clients.get(ip) or {}).get("vlessSessions", 0)),
+            "traffic": {
+                "todayBytes": today_total,
+                "monthBytes": month_total,
+                "hy2TodayBytes": int(agg["hy2TodayBytes"]),
+                "vlessTodayBytes": int(agg["vlessTodayBytes"]),
+                "hy2MonthBytes": int(agg["hy2MonthBytes"]),
+                "vlessMonthBytes": int(agg["vlessMonthBytes"]),
+            },
+        }
+        rows.append((today_total, month_total, last_seen, entry))
+
+    rows.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in rows]
+
+
+def build_clients_fallback(
+    vless_clients: dict[str, dict[str, Any]],
+    hy2_journal_clients: dict[str, dict[str, Any]],
+    known_exact: dict[str, str],
+    known_networks: list[tuple[ipaddress._BaseNetwork, str]],
+) -> list[dict[str, Any]]:
+    all_ips = set(vless_clients) | set(hy2_journal_clients)
+    rows: list[tuple[datetime, dict[str, Any]]] = []
+    for ip in all_ips:
+        v_info = vless_clients.get(ip)
+        h_info = hy2_journal_clients.get(ip)
+        if h_info and v_info:
+            last_seen = max(h_info["lastSeen"], v_info["lastSeen"])
+            node = "hy2 + vless"
+            source = "hysteria + nginx"
+            today_bytes: int | None = v_info["vlessBytes"]
+        elif h_info:
+            last_seen = h_info["lastSeen"]
+            node = "hy2"
+            source = "hysteria journal"
+            today_bytes = None
+        else:
+            assert v_info is not None
+            last_seen = v_info["lastSeen"]
+            node = "vless"
+            source = "nginx access log"
+            today_bytes = v_info["vlessBytes"]
+
+        label = resolve_known_label(ip, known_exact, known_networks)
+        rows.append((
+            last_seen,
+            {
+                "id": f"ip-{ip}",
+                "label": label or ip,
+                "ip": ip,
+                "known": label is not None,
+                "lastSeen": last_seen.isoformat(timespec="seconds"),
+                "node": node,
+                "source": source,
+                "hy2Sessions": int((h_info or {}).get("hy2Sessions", 0)),
+                "vlessSessions": int((v_info or {}).get("vlessSessions", 0)),
+                "traffic": {
+                    "todayBytes": today_bytes,
+                    "monthBytes": None,
+                },
+            },
+        ))
+
+    rows.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in rows]
 
 
 def discover_subscription_yaml(subs_dir: Path = DEFAULT_SUBS_DIR) -> Path | None:
@@ -722,6 +960,7 @@ def build_status(
     xray_inbound_tag: str = DEFAULT_XRAY_INBOUND_TAG,
     xray_user_email: str = DEFAULT_XRAY_USER_EMAIL,
     state_file: Path | None = DEFAULT_STATE_FILE,
+    nft_table: str = DEFAULT_NFT_TABLE,
 ) -> dict[str, Any]:
     subscription, errors = read_subscription(yaml_path, subscription_url)
     services = [service_status(name) for name in ["nginx", "xray", "hysteria"]]
@@ -735,18 +974,34 @@ def build_status(
     errors.extend(xray_errors)
 
     today = now_local().date()
-    known_clients = load_known_clients(known_clients_path)
+    known_exact, known_networks = load_known_clients(known_clients_path)
     vless_clients, nginx_today_bytes = collect_vless_nginx_clients(access_log, today)
-    hy2_clients = collect_hysteria_journal_clients(hy2_active, today)
-    clients = merge_clients(vless_clients, hy2_clients, known_clients)
-    today_ips = {c["ip"] for c in clients}
+    hy2_journal_clients = collect_hysteria_journal_clients(hy2_active, today)
+    nft_ip_stats = collect_nft_hy2_ip_stats(nft_table) if hy2_active else {}
 
-    if hy2_stats is not None or xray_stats is not None:
+    if hy2_stats is not None or xray_stats is not None or nft_ip_stats:
         state = load_state(state_file)
-        traffic, node_summaries = update_traffic_state(state, today, hy2_stats, xray_stats, today_ips)
+        traffic, node_summaries, ip_aggregates = update_traffic_state(
+            state=state,
+            today=today,
+            hy2_stats=hy2_stats,
+            xray_stats=xray_stats,
+            nft_ip_stats=nft_ip_stats,
+            vless_clients=vless_clients,
+            hy2_journal_clients=hy2_journal_clients,
+        )
         save_state(state_file, state)
+        clients = build_clients_from_aggregates(
+            ip_aggregates=ip_aggregates,
+            ip_meta=state.get("ipMeta") or {},
+            vless_clients=vless_clients,
+            hy2_journal_clients=hy2_journal_clients,
+            known_exact=known_exact,
+            known_networks=known_networks,
+        )
     else:
         node_summaries = None
+        clients = build_clients_fallback(vless_clients, hy2_journal_clients, known_exact, known_networks)
         traffic = {
             "todayBytes": nginx_today_bytes if access_log.exists() else None,
             "monthBytes": None,
@@ -792,7 +1047,7 @@ def parse_args() -> argparse.Namespace:
         "--known-clients",
         type=Path,
         default=DEFAULT_KNOWN_CLIENTS,
-        help="JSON file mapping display labels to known IP lists",
+        help="JSON file mapping display labels to known IP or CIDR lists",
     )
     parser.add_argument(
         "--hysteria-config",
@@ -826,6 +1081,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_STATE_FILE,
         help="Persistent JSON file for daily/monthly traffic counters",
     )
+    parser.add_argument(
+        "--nft-table",
+        default=DEFAULT_NFT_TABLE,
+        help="nftables inet table name for per-IP UDP 443 byte counters",
+    )
     return parser.parse_args()
 
 
@@ -844,6 +1104,7 @@ def main() -> None:
         xray_inbound_tag=args.xray_inbound_tag,
         xray_user_email=args.xray_user_email,
         state_file=args.state_file,
+        nft_table=args.nft_table,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
